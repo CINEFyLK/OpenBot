@@ -1,869 +1,967 @@
-# CINEFy MD — WhatsApp Automation Bot
+# OpenBot by Sanuka
 
-A multi-provider WhatsApp automation bot built on the [`amiudmodz`](https://www.npmjs.com/package/amiudmodz) fork of [Baileys](https://github.com/WhiskeySockets/Baileys), with an Express control plane for pairing, session lifecycle management, and live status.
+A multi-session WhatsApp bot built on **Baileys 7.1.1** with a built-in web dashboard for
+linking devices, monitoring sessions and controlling the bot — plus a plugin-style command
+system, an AI assistant layer, and media downloaders.
 
-> **Runtime:** Node.js 18+ · ESM (`"type": "module"`) · top-level `await` entry point
-> **Package name:** `OpenBot` · **License:** ISC/MiT
+This document explains **what the project is, how it is wired together, how a message flows
+through it, and how to extend or operate it**. Read the [Architecture](#architecture) and
+[Pairing flow](#pairing-flow-the-8-digit-code) sections if you only have five minutes.
+
 ---
 <img src="images/image.png" alt="CINEFy Pro Interface" width="92%" style="border-radius: 20px; border: 3px solid #00ff00; box-shadow: 0 0 60px rgba(0, 255, 0, 0.35); margin-bottom: 25px;" />
+---
 
+## Table of contents
 
-## Table of Contents
-
-- [Architecture](#architecture)
+- [What it does](#what-it-does)
+- [Tech stack](#tech-stack)
 - [Requirements](#requirements)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Boot Sequence](#boot-sequence)
-- [Connection Lifecycle](#connection-lifecycle)
-- [Session Persistence](#session-persistence)
-- [Control Plane API](#control-plane-api)
-- [Command System](#command-system)
-- [Command Reference](#command-reference)
-- [Downloader Engine](#downloader-engine)
-- [Movie Engine](#movie-engine)
-- [AI Layer](#ai-layer)
-- [Logging](#logging)
-- [Project Layout](#project-layout)
-- [Extending](#extending)
-- [Deployment](#deployment)
-- [Security Notes](#security-notes)
+- [Quick start](#quick-start)
+- [Environment variables](#environment-variables)
+- [Project structure](#project-structure)
+- [Architecture](#architecture)
+  - [Startup sequence](#1-startup-sequence)
+  - [Session lifecycle](#2-session-lifecycle)
+  - [Pairing flow (the 8-digit code)](#pairing-flow-the-8-digit-code)
+  - [Reconnect & failure handling](#4-reconnect--failure-handling)
+  - [Incoming message pipeline](#5-incoming-message-pipeline)
+  - [Command system](#6-command-system)
+  - [Interactive reply sessions](#7-interactive-reply-sessions)
+  - [Downloader engine](#8-downloader-engine)
+  - [AI layer](#9-ai-layer)
+  - [Dashboard & REST API](#10-dashboard--rest-api)
+  - [Per-session settings](#11-per-session-settings)
+- [REST API reference](#rest-api-reference)
+- [Command reference](#command-reference)
+- [Writing a new command](#writing-a-new-command)
+- [Runtime data & storage](#runtime-data--storage)
+- [NPM scripts & utilities](#npm-scripts--utilities)
+- [Troubleshooting](#troubleshooting)
+- [Operational notes & limitations](#operational-notes--limitations)
+- [Safety, security & legal](#safety-security--legal)
 
 ---
 
-## Architecture
+## What it does
 
-The system is split into two long-lived subsystems that share a single process:
+- **Links WhatsApp accounts without scanning a QR code.** The dashboard asks for a phone
+  number and returns an **8-digit pairing code** that you type into WhatsApp → Linked Devices.
+- **Runs multiple WhatsApp sessions in one Node.js process.** Each "session" is an
+  independent Baileys socket with its own saved credentials.
+- **Restores saved sessions** automatically on startup.
+- **Ships a web dashboard** (Express + vanilla JS) to pair devices, start/restart/stop/delete
+  sessions and watch live status, uptime and memory.
+- **Exposes a JSON REST API** for everything the dashboard does.
+- **Answers commands** sent to the linked WhatsApp number:
+  - AI chat (Gemini, Groq, Mistral, Cerebras, OpenRouter, Pollinations, Meta AI)
+  - AI image generation
+  - YouTube / TikTok / Facebook / MediaFire downloads
+  - Movies & TV series search/download
+  - Utilities: menu, ping, uptime, JID, profile picture, view-once recovery, media compression,
+    voice/document conversion
+- **Handles reconnects gracefully**, including transient DNS/network failures while pairing.
 
-```
-┌──────────────────────── Node.js process ────────────────────────┐
-│                                                                 │
-│  ┌──────────────────────────┐        ┌──────────────────────┐  │
-│  │  Control Plane (Express) │        │  Data Plane (Baileys)│  │
-│  │  src/api/server.js       │        │  src/bot.js          │  │
-│  │  src/api/routes.js       │◄──────►│  src/events/*        │  │
-│  │  src/dashboard/**        │ import │  src/commands/**     │  │
-│  └──────────────────────────┘  calls └──────────┬───────────┘  │
-└─────────────────────────────────────────────────┼──────────────┘
-                                                  │
-                              ┌───────────────────┼───────────────────┐
-                              ▼                   ▼                   ▼
-                        aiudmodz socket      downloader engine      movie engine
-                       (WhatsApp Web)         (yt-dlp + ffmpeg)     (HTTP API)
-```
+> The bot replies looking like a normal WhatsApp client. There is no webhook and no external
+> database — everything runs locally and state is kept in memory or on disk.
 
-**Control plane** — an Express server exposing bot lifecycle verbs over `/api/bot`, plus a static dashboard. It imports the bot module directly and mutates socket state in-process; there is no queue, broker, or IPC hop.
+---
 
-**Data plane** — a single `makeWASocket()` instance wired to a recursive command loader. Message handling is entirely pull-through: the socket emits `messages.upsert`, the dispatcher extracts text, resolves a command from a `Map`, and invokes it.
+## Tech stack
 
-Key architectural properties:
+| Area | Technology |
+| --- | --- |
+| Runtime | Node.js (ES Modules, global `fetch`) |
+| WhatsApp engine | [`@whiskeysockets/baileys`](https://github.com/WhiskeySockets/Baileys) `7.1.1` |
+| HTTP server / dashboard API | Express 4 |
+| Config | `dotenv` |
+| Media downloading | `yt-dlp` (audio/video), `ffmpeg` (merge/compress), optional `aria2c` |
+| AI providers | `@google/genai` (Gemini), `@mistralai/mistralai`, Groq, Cerebras, OpenRouter, Pollinations (REST) |
+| HTTP client | Native `fetch` + `axios` |
+| Logging | Custom logger (`src/lib/logger.js`) → console + `logs/error.log` |
 
-- **Single socket, single owner.** One module-scoped `sock` variable; all lifecycle functions mutate or replace it. There is no multi-session support.
-- **Lazy command registry.** Commands are dynamically `import()`ed at startup and cached in a `Map` keyed by lowercase name plus every alias. A `commandsReady` promise is awaited at the top of every message batch so no message races an incomplete registry.
-- **In-memory state.** The movie engine, downloader search state, and the Baileys version cache all live in module scope and are lost on restart. Nothing but the auth directory is persisted.
-- **Best-effort reconnection.** Disconnects are classified by `DisconnectReason`; transient codes self-heal on a timer, terminal codes (`loggedOut`) stop the loop and require re-pairing.
+Unused packages (`sharp`, `openai`, `cheerio`, `fluent-ffmpeg`) have been removed. Media
+compression uses the system `ffmpeg` binary through `child_process`; `@ffmpeg-installer/ffmpeg`
+is imported dynamically only as a fallback when `ffmpeg` is not on `PATH`.
 
 ---
 
 ## Requirements
 
-| Component | Version | Notes |
-|-----------|---------|-------|
-| Node.js | ≥ 18 | ESM + top-level await |
-| `yt-dlp` | latest | Required by all downloader commands except `mediafire` |
-| `ffmpeg` | any | Optional; enables MP3 transcoding (audio falls back to M4A/WebM/Opus) |
-| Python | 3.x | Only if invoking yt-dlp as `py -m yt_dlp` |
-
-Install the external binaries:
-
-```bash
-# yt-dlp (pick one)
-py -m pip install -U yt-dlp      # Windows
-python3 -m pip install -U yt-dlp # Linux/macOS
-# or: winget install yt-dlp
-
-# ffmpeg
-winget install Gyan.FFmpeg       # Windows
-sudo apt install ffmpeg          # Debian/Ubuntu
-brew install ffmpeg              # macOS
-```
-
-A bundled `@ffmpeg-installer/ffmpeg` binary is present as an npm dependency, but `src/engines/downloader/downloader.engine.js` probes the **system** `ffmpeg` on `PATH` — the npm binary is not wired into the probe.
+- **Node.js 20+** (the project uses ESM and global `fetch`; tested on Node 24).
+- **yt-dlp** for `.song`, `.ytmp4` and `.fb`:
+  ```bash
+  py -m pip install -U yt-dlp
+  # or: python -m pip install -U yt-dlp
+  # or install the yt-dlp binary and put it on PATH
+  ```
+  The engine tries `py -m yt_dlp`, then `python -m yt_dlp`, then `yt-dlp`.
+- **ffmpeg** on `PATH` for `/compress` and for yt-dlp video merging.
+- (Optional) **aria2c** on `PATH` — the downloader automatically uses it for faster downloads.
+- A phone with WhatsApp to link, and a working internet connection.
+- Port `3000` free (or set `PORT`).
 
 ---
 
-## Installation
+## Quick start
 
 ```bash
-git clone <your-repo-url>
-cd angel-glitchers-bot
+# 1. Install dependencies
 npm install
-cp .env.example .env    # then edit
+
+# 2. Create your .env (see the table below)
+#    Minimum: PORT, OWNER_NUMBER, BOT_PREFIX, SESSION_DIR
+
+# 3. Start the bot
 npm start
+# or
+node index.js
 ```
 
-The dashboard is served at `http://localhost:${PORT:-3000}`.
+You should see something like:
+
+```
+INFO: 🚀 Starting OpenBot by Sanuka...
+📡 Loaded command: menu
+...
+INFO: 🌐 Dashboard: http://localhost:3000
+INFO: ✅ System ready.
+```
+
+Then:
+
+1. Open <http://localhost:3000>.
+2. Go to **Link Device**.
+3. Enter a **Session ID** (e.g. `user_947`) and your **phone number with country code**
+   (digits only, e.g. `94701373894` — no `+`, no leading `0`).
+4. Click **Generate Pairing Code**, then on your phone open
+   **WhatsApp → Settings → Linked devices → Link a device → Link with phone number** and enter
+   the 8-character code.
+
+The session is persisted under `src/sessions/<sessionId>/` and restored on the next start.
 
 ---
 
-## Configuration
+## Environment variables
 
-All configuration is environment-driven and parsed once in `config.js`.
+Create `.env` in the project root. Only the variables you need are required.
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `PORT` | `3000` | Express listen port (`parseInt(...) \|\| 3000`) |
-| `OWNER_NUMBER` | — | Owner number, normalized to digits only |
-| `BOT_PREFIX` | `.` | Command prefix; matched with `text.startsWith()` |
-| `AUTH_DIR` | `./auth` | Resolved relative to project root via `path.join(rootDir, ...)` |
-| `GEMINI_API_KEY` | — | `.ai`, `.kyrexi` |
-| `MISTRAL_API_KEY` | — | `.mistral` |
-| `GROQ_API_KEY` | — | `.groq` |
-| `OPENROUTER_API_KEY` | — | `.openrouter` |
-| `CEREBRAS_API_KEY` | — | `.cerebra`, `.imaginecerebra` |
-| `KYREXI_API_KEY` | — | `.kyrexi` |
-| `POLLINATIONS_API_KEY` / `POLLINATIONS_KEY` | — | All Pollinations-routed chat and image commands; first non-empty wins |
+| Variable | Default | Used by | Purpose |
+| --- | --- | --- | --- |
+| `PORT` | `3000` | `config.js` | Dashboard/API port. |
+| `OWNER_NUMBER` | `''` | `config.js`, owner commands | Phone number (digits only) allowed to run owner-only commands. **If empty, everyone is treated as owner.** |
+| `BOT_PREFIX` | `.` | `config.js` | Command prefix. |
+| `SESSION_DIR` | `./src/sessions` | `config.js` | Where Baileys auth state folders live. |
+| `PAIRING_TIMEOUT_MS` | `120000` | `botmanager.js` | How long a pairing request waits across reconnects before failing. |
+| `LOG_LEVEL` | `info` | `logger.js` | Passed to Baileys (`info`, `warn`, `debug`, ...). |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | — | `ai`, `kyrexi` | Google Gemini API key. |
+| `MISTRAL_API_KEY` (typo fallback `MIATRALAPI_KEY`) | — | `mistral` | Mistral API key. |
+| `GROQ_API_KEY` | — | `groq` | Groq API key. |
+| `CEREBRAS_API_KEY` | — | `cerebra` | Cerebras API key. |
+| `OPENROUTER_API_KEY` | — | `openrouter` | OpenRouter API key. |
+| `POLLINATIONS_API_KEY` (legacy alias `POLLINATIONS_KEY`) | — | `chat*`, `imagine*` | Optional Pollinations key (works without one, but rate-limited). |
+| `KYREXI_API_KEY` | — | `kyrexi` | Fallback key for the Kyrexi persona. |
+| `CHAMA_API_KEY` | — | `movie`, `cinesubz` | API key for the Chama movie/TV API. |
 
-```bash
+Example minimal `.env`:
+
+```env
 PORT=3000
 OWNER_NUMBER=94706000390
 BOT_PREFIX=.
-AUTH_DIR=./auth
-GEMINI_API_KEY=...
-MISTRAL_API_KEY=...
-GROQ_API_KEY=...
-OPENROUTER_API_KEY=...
-CEREBRAS_API_KEY=...
-KYREXI_API_KEY=...
-POLLINATIONS_API_KEY=...
+SESSION_DIR=./src/sessions
+PAIRING_TIMEOUT_MS=120000
 ```
-
-> AI keys are **optional**. Each command reads its own key at call time, so you can enable only the providers you have keys for. Missing keys surface as command-level failures caught by the dispatcher, which replies `❌ Command failed.`
-
-**Normalization:** `OWNER_NUMBER` is stripped of all non-digits at load (`replace(/\D/g, '')`), so `+94 70 600 0390` and `94706000390` are equivalent.
 
 ---
 
-## Boot Sequence
+## Project structure
 
-`index.js` performs three steps at module top level, in order:
+```
+whatsapp bot/
+├── index.js                      # Process entry point: starts HTTP server, restores sessions, handles shutdown
+├── config.js                     # Loads .env and exports { port, owner, prefix, sessionDir }
+├── flow.js                       # Dev utility: prints an annotated directory tree (node flow.js)
+├── package.json                  # Dependencies and scripts
+├── .env                          # Local secrets (never commit)
+├── .cache/
+│   └── downloader/               # Temp yt-dlp job dirs (created on demand, auto-cleaned)
+├── logs/
+│   └── error.log                 # Errors/fatals written by src/lib/logger.js
+│
+└── src/
+    ├── api/
+    │   ├── server.js             # Express app: JSON parser, API routes, static dashboard, SPA fallback
+    │   ├── routes/
+    │   │   └── session.routes.js # /api/sessions routes
+    │   └── controllers/
+    │       ├── session.controller.js   # List/pair/status/start/restart/stop/delete handlers
+    │       └── settings.controller.js  # GET/PUT per-session settings
+    │
+    ├── core/
+    │   ├── botmanager.js         # The heart: socket creation, reconnect, pairing, session registry
+    │   ├── sessionmanager.js     # Session folder helpers: path, exists, delete, isRegistered
+    │   └── settingsmanager.js    # Per-session settings schema, defaults, atomic JSON store
+    │
+    ├── events/
+    │   └── messages.js           # Command loader + incoming message router + cooldowns
+    │
+    ├── commands/                 # Auto-loaded command plugins (recursive)
+    │   ├── ai/                   # AI chat and image commands
+    │   │   ├── _shared.js        # Pollinations helpers (not a command)
+    │   │   ├── ai.js             # Gemini persona
+    │   │   ├── kyrexi.js         # Gemini persona (Kyrexi)
+    │   │   ├── groq.js           # Groq / Llama 3.3
+    │   │   ├── mistral.js        # Mistral Small
+    │   │   ├── openrouter.js     # OpenRouter
+    │   │   ├── cerebra.js        # Cerebras
+    │   │   ├── meta.js           # Mentions the official Meta AI account
+    │   │   ├── chat.js           # Pollinations "openai"
+    │   │   ├── chatgpt.js        # Pollinations "openai"
+    │   │   ├── chatclaude.js     # Pollinations "claude-large"
+    │   │   ├── chatgemini.js     # Pollinations "gemini-3-flash"
+    │   │   ├── chatqwen.js       # Pollinations "qwen-coder"
+    │   │   ├── chatllama.js      # Pollinations "llama"
+    │   │   ├── imagine.js        # Pollinations image generation
+    │   │   └── imaginecerebra.js # Pollinations image generation (persona)
+    │   ├── downloader/
+    │   │   ├── _downloadCommand.js  # Factory used by yt-dlp commands (not a command)
+    │   │   ├── song.js           # YouTube audio
+    │   │   ├── ytmp4.js          # YouTube video
+    │   │   ├── fb.js             # Facebook video
+    │   │   ├── tiktok.js         # TikTok HD (tikwm API)
+    │   │   └── mediafire.js      # MediaFire file info + download
+    │   └── general/
+    │       ├── menu.js           # Interactive menu + buildAiMenu / sendMenuMessage (also imported by aimenu)
+    │       ├── aimenu.js         # Opens the AI menu directly
+    │       ├── alive.js          # Bot/system status
+    │       ├── ping.js           # Latency check
+    │       ├── jid.js            # Current chat/group JID
+    │       ├── getdp.js          # Profile picture
+    │       ├── vo.js             # Re-send view-once media
+    │       ├── compress.js       # ffmpeg compression of replied video/audio
+    │       ├── document.js       # Convert replied media to a document
+    │       ├── movie.js          # Movie/TV search/download (Chama API)
+    │       ├── moviebox.js       # Alias of movie
+    │       └── cinesubz.js       # Cinesubz movie search/download
+    │
+    ├── engines/
+    │   └── downloader/
+    │       ├── downloader.engine.js  # yt-dlp wrapper: search, download, size limits, caching
+    │       ├── youtube.engine.js     # Thin re-export of downloadYoutubeVideo
+    │       └── movie.engine.js       # Stateful movie/TV session engine (search→season→episode→quality)
+    │
+    ├── lib/
+    │   ├── logger.js             # Console logger + error.log writer (Baileys-compatible interface)
+    │   ├── sessionkey.js         # Per-sender session key (participant in groups)
+    │   └── fetch.js              # Tiny fetchJSON helper
+    │
+    ├── wrappers/
+    │   └── sendtext.js           # sendText(sock, jid, text)
+    │
+    ├── dashboard/
+    │   ├── pages/index.html      # Single-page dashboard (overview + link device + settings)
+    │   ├── styles.css            # Dashboard styling
+    │   └── utils/api.js          # Browser-side fetch wrapper for the REST API
+    │
+    ├── assets/
+    │   └── menu-banner.png       # Image used as the menu header
+    │
+    ├── database/
+    │   └── sessions/<sessionId>/settings.json  # Per-session settings — should be gitignored
+    │
+    └── sessions/                 # Runtime auth state (one folder per session) — should be gitignored
+        └── <sessionId>/
+            ├── creds.json        # Registered credentials + device identity
+            ├── app-state-sync-key-*.json
+            ├── pre-key-*.json
+            └── session-*.json
+```
 
-1. **Create and bind the control plane.** `createServer()` returns a configured Express app; `.listen(config.port)` logs the dashboard URL.
-2. **Probe for an existing session.** `isPaired()` reads `<AUTH_DIR>/creds.json` and returns `JSON.parse(raw)?.registered === true`. A missing or malformed file is swallowed and treated as unpaired.
-3. **Start the data plane.** `startBot()` creates the auth state directory, loads multi-file credentials, resolves the Baileys version, and constructs the socket.
+---
 
-Because step 3 is awaited at top level, a fatal error during socket construction rejects the module and terminates the process.
+## Architecture
 
-### Socket construction
+At a glance:
+
+```mermaid
+flowchart LR
+    subgraph Browser
+        UI[Dashboard SPA]
+    end
+
+    subgraph Node["Node.js process — index.js"]
+        EX[Express server<br/>src/api/server.js]
+        BM[botmanager.js<br/>session registry + sockets]
+        SM[sessionmanager.js<br/>auth folder helpers]
+        ROUTER[messages.js<br/>command router]
+        CMDS[src/commands/**<br/>plugins]
+        ENG[engines/**<br/>yt-dlp + movie API]
+        DISK[(src/sessions/<id>/)]
+        LOG[(logs/error.log)]
+    end
+
+    WA[(WhatsApp Web<br/>web.whatsapp.com)]
+
+    UI -- REST --> EX
+    EX -- start/pair/stop --> BM
+    BM -- read/write auth --> SM
+    SM --> DISK
+    BM <-- WebSocket --> WA
+    WA -- messages.upsert --> BM
+    BM --> ROUTER
+    ROUTER --> CMDS
+    CMDS --> ENG
+    BM -- logger --> LOG
+```
+
+### 1. Startup sequence
+
+`index.js`:
+
+1. Loads `config.js` (which runs `dotenv`).
+2. Calls `createServer()` and starts Express on `config.port`.
+3. Reads `config.sessionDir`; for each sub-folder it checks
+   `isSessionRegistered(id)` (`creds.json` with `"registered": true`) and calls
+   `startSession(id)` for the ones that are complete. Incomplete folders are skipped
+   (`🗑️ Skipping incomplete session`).
+4. Logs `✅ System ready.`
+5. Registers `SIGINT`/`SIGTERM` handlers that stop all sockets, close the HTTP server and force
+   exit after 5 seconds if shutdown hangs.
+
+The bot does **not** exit if WhatsApp is unreachable at boot; sockets retry in the background.
+
+### 2. Session lifecycle
+
+A **session** is identified by a `sessionId` (letters, digits, `_`, `-`). It is:
+
+- the key in `botmanager`'s `activeSessions` map (an in-memory registry of live sockets),
+- the name of a folder under `src/sessions/` that stores Baileys auth state.
+
+`botmanager.js` keeps:
+
+| State | Purpose |
+| --- | --- |
+| `activeSessions` | `sessionId → Baileys socket` (the source of truth for "is it running") |
+| `startInFlight` | De-duplicates concurrent `startSession()` calls |
+| `reconnectTimers` | Pending reconnect timers per session |
+| `pendingPairings` | De-duplicates concurrent pairing requests per session |
+| `pairingWaiters` | Pairing requests waiting for a socket/QR event |
+| `groupMetadataCache` | 5-minute TTL cache of group metadata |
+
+`startSession(sessionId)` is concurrency-safe: it returns an existing live socket, joins an
+in-progress start, or creates exactly one new socket.
+
+Before creating the socket, `createSession()` performs a safety check:
+
+> If `creds.json` contains `me` but `registered !== true`, the session is an **incomplete
+> pairing** (the phone number was written when a code was requested but the code was never
+> entered). Baileys would then send a *login* handshake and WhatsApp would never offer a new
+> code. The code auto-resets those credentials so pairing can start clean.
+
+### 3. Pairing flow (the 8-digit code)
+
+This is the most important flow in the project. The dashboard calls:
+
+```
+POST /api/sessions/pair  { "sessionId": "user_947", "phoneNumber": "94701373894" }
+```
+
+`session.controller.js` → `botmanager.generatePairingCode()` → `prepareAndPair()`:
+
+1. **Validate** the phone number (strip everything but digits, require ≥ 6 digits).
+2. **Refuse if already linked** — if `creds.json` says `registered: true`, return
+   `409 ALREADY_REGISTERED`. Delete the session first if you really want to re-link.
+3. **Reuse or reset**
+   - If a live socket is already waiting for pairing (`_isPairingReady` and the WebSocket is
+     open), reuse it and just request another code.
+   - Otherwise `removeSession()` + `deleteSession()` (wipe auth) and `startSession()` fresh.
+4. **Wait for pairing readiness** (`waitForPairingReady`) — resolves when the socket emits
+   either a QR (`qr`) or `connection === 'open'`. **Waiters are tracked per session, not per
+   socket**, so a socket that dies from a DNS/network blip is replaced by the reconnector and
+   the same pairing request keeps waiting on the next socket.
+5. **Request the code** with `sock.requestPairingCode(phoneNumber)`. If the request fails
+   because the socket closed/replaced, the loop waits for the next socket and retries.
+6. **Return** the code to the dashboard. It is valid for a limited time (typically a couple of
+   minutes); generate a new one if it expires.
+
+Timing and errors:
+
+- The whole operation is bounded by `PAIRING_TIMEOUT_MS` (default **120 s**).
+- Requests are **de-duplicated**: clicking "Generate" twice returns the same in-flight result
+  instead of destroying the socket the first request is using.
+- Error codes returned to the API:
+  - `INVALID_PHONE` → HTTP 400
+  - `ALREADY_REGISTERED` → HTTP 409
+  - `PAIRING_TIMEOUT` → HTTP 504
+  - anything else → HTTP 500
+
+Once the code is entered on the phone, Baileys emits `creds.update` with
+`registered: true` and the server asks for a restart (`status 515`). The bot reconnects
+automatically and the session becomes `connected`.
+
+### 4. Reconnect & failure handling
+
+Baileys 7 destroys the socket (`end()`) when the connection ends, so the app creates a **new
+socket** for each connection attempt. `botmanager.js` drives that loop:
+
+- On `connection: 'close'` it ignores events from **stale sockets** (identity check
+  `activeSessions.get(sessionId) === sock`), deletes the dead socket, clears timers and
+  schedules a reconnect.
+- `DisconnectReason.restartRequired` (515) → reconnect after **1 s**.
+- Everything else except `loggedOut` (401) → reconnect after **5 s**.
+- `loggedOut` → stop permanently and fail any pending pairing.
+- If creating a socket fails during a reconnect, it schedules another attempt after 10 s.
+- DNS/network failures (`ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`,
+  `WebSocket Error`) are logged as network problems, not session failures, and retrying
+  continues. This is what makes pairing survive a short internet/DNS outage instead of
+  aborting the request.
+- `removeSession()` deletes the session from the registry **before** ending its socket, so the
+  old socket can never evict a newer one or trigger a phantom reconnect.
+
+### 5. Incoming message pipeline
+
+Every socket listens to `messages.upsert` and calls `handleMessage(sock, m)` in
+`src/events/messages.js`:
+
+```
+messages.upsert
+   │
+   ├─ wait until all command modules are loaded
+   ├─ for each message in the batch (Promise.allSettled)
+   │    ├─ extract text (conversation / extendedText / captions)
+   │    ├─ ignore empty messages
+   │    ├─ is it a command? (starts with config.prefix)
+   │    ├─ if NOT a command, check numeric reply sessions:
+   │    │     • downloader search     → route to `.song` / `.ytmp4` / `.fb` (single digit)
+   │    │     • movie engine session  → route to `.movie`
+   │    │     • interactive menu      → route to `.menu`
+   │    ├─ look up command by name/alias (case-insensitive)
+   │    ├─ run owner-only middleware if the command declares it
+   │    ├─ apply per-sender cooldown for "heavy" commands (2.5 s)
+   │    └─ invoke run() or execute() with (sock, sender, args, msg)
+   └─ on any throw: reply "❌ Command failed."
+```
+
+Notable details:
+
+- Commands can be invoked as `.name arg1 arg2`; `args` is the whitespace-split remainder.
+- Heavy commands (`AI` category + `song`, `ytmp4`, `tiktok`, `fb`, `mediafire`, `movie`,
+  `cinesubz`, `moviebox`, `compress`, `document`) are rate-limited **per sender + command**
+  to 2.5 s.
+- Owner-only commands declare a `middleware(senderJid, config.owner)` function (for example
+  `(jid, owner) => jid === `${owner}@s.whatsapp.net``). Sender resolution tries
+  `participantAlt`/`remoteJidAlt` (phone number) first and falls back to LID-to-PN mapping.
+- `fromMe` messages are ignored by the router (prevents the bot from reacting to its own
+  output).
+
+### 6. Command system
+
+Commands are **plain ES modules** discovered recursively from `src/commands/`. Any `.js` file
+that default-exports an object with a `name` becomes a command. Files starting with `_` are
+conventionally shared helpers (they are still imported, but have no `name`).
+
+A command object supports:
 
 ```js
-makeWASocket({
-  version:                 await getBaileysVersion(),  // cached 6h
-  auth:                    state,                       // useMultiFileAuthState
-  logger,                                        // Baileys-compatible logger
-  browser:                 Browsers.ubuntu('Chrome'),
-  connectTimeoutMs:        60000,
-  keepAliveIntervalMs:     15000,
-  markOnlineOnConnect:     true,
-  generateHighQualityLinkPreview: true,
-  shouldSyncHistoryMessage: () => !isRegistered,
-  syncFullHistory:         false,
-  antiban:                 false
-})
+export default {
+  name: 'example',                // required, lowercase
+  aliases: ['ex', 'demo'],        // optional, registered automatically
+  desc: 'What it does',           // shown in menus / docs
+  category: 'general',            // 'ai' | 'general' | 'utility' | 'tools' | ...
+  middleware: (jid, owner) => jid === `${owner}@s.whatsapp.net`,  // optional owner gate
+  run: async (sock, sender, args, msg) => { /* ... */ }
+  // or
+  execute: async (sock, msg, args) => { /* ... */ }
+};
 ```
 
-Two flags deserve attention:
+The loader (`registerCommand`) is case-insensitive and registers both `name` and every entry
+in `aliases`. It does **not** read a singular `alias` property — use `aliases`.
 
-- `shouldSyncHistoryMessage: () => !isRegistered` is a **predicate evaluated per sync decision**, not a boolean. History is only pulled until the first successful registration, then the closure variable flips to `true` and history sync stops permanently for that socket.
-- `antiban: false` disables Baileys' evasion heuristics. This reduces latency and log noise but increases the risk of a `401`/`403` disconnect on aggressive usage patterns.
+Errors thrown by a command are caught by the router, logged, and turned into a generic error
+reply so one bad command cannot crash the socket.
 
-### Version cache
+### 7. Interactive reply sessions
 
-`fetchLatestBaileysVersion()` is a network call, so it is memoized:
+Several features are multi-step conversations. They keep **in-memory state per sender JID**
+(so two users can flow independently):
 
-- `VERSION_TTL_MS = 6 * 60 * 60 * 1000` (6 hours)
-- On `DisconnectReason.restartRequired` or `connectionLost`, the cache is invalidated (`version = null`, `versionFetchedAt = 0`) so the next reconnect re-resolves against current WhatsApp Web. This is the correct response to those codes — a stale version is the usual root cause.
+| Feature | Module | Trigger | State / TTL |
+| --- | --- | --- | --- |
+| Main menu navigation | `commands/general/menu.js` | `.menu`, then reply `0-4` | 5 minutes |
+| Downloader search pick | `commands/downloader/_downloadCommand.js` | `.song` / `.ytmp4` query, then reply `1-5` | 3 minutes |
+| Movie / TV flow | `engines/downloader/movie.engine.js` | `.movie query`, then reply numbers | 5 minutes (`SEARCH_SELECT → TV_SEASON_SELECT → TV_EPISODE_SELECT → QUALITY_SELECT`) |
+| MediaFire confirm | `commands/downloader/mediafire.js` | `.mediafire <url>`, then reply `1` | 2 minutes (own `messages.upsert` listener) |
+| Cinesubz selection | `commands/general/cinesubz.js` | `.cinesubz query`, then reply numbers | 5 minutes (own `messages.upsert` listeners) |
 
----
+Numeric replies are routed centrally by `messages.js` only when the sender has an active
+session in the corresponding engine. Session state is keyed per sender (the participant in
+groups, so two members cannot answer each other's prompt). Commands like MediaFire and Cinesubz
+register temporary listeners themselves and expire them on a timer.
 
-## Connection Lifecycle
+### 8. Downloader engine
 
-State is tracked in a module-scoped object and projected through `getStatus()`:
+`src/engines/downloader/downloader.engine.js` wraps `yt-dlp`:
 
-```js
-status = { state: 'offline', registered: false, connectedJid: null, lastError: null }
-```
+- Tries `py -m yt_dlp`, then `python -m yt_dlp`, then `yt-dlp`.
+- **Search**: `ytsearchN:<query>` with `--flat-playlist` (fast), cached 5 minutes.
+- **Info**: `--dump-single-json`, cached 10 minutes.
+- **Download**: prefers `avc1` video + `mp4a` audio (H.264/AAC), up to 480p then 720p, with
+  progressively looser fallbacks. Uses aria2c when available.
+- **Normalization**: probes the result and remuxes (or transcodes VP9/AV1) to H.264/AAC MP4
+  with `+faststart`, so WhatsApp can actually play it. Falls back with a warning if conversion
+  is impossible.
+- **Limits**: audio ≤ 25 MB, video ≤ 64 MB (`--max-filesize`), and a post-download size check.
+- **Temp files**: `.cache/downloader/<uuid>/`, removed after the command sends the media.
+- Returns `{ success, filePath, mimetype, fileName, title, ... , cleanup() }`.
 
-`state` transitions: `offline → connecting → open → offline`.
+The `createDownloadCommand()` factory (`commands/downloader/_downloadCommand.js`) turns that
+into `.song`, `.ytmp4` and `.fb` behaviors:
 
-### Event wiring
+- direct URL → download immediately,
+- search query for YouTube → numbered list of up to 5 results (thumbnail + caption), reply `1-5` to download or `0` to cancel,
+- audio sends as a WhatsApp audio message, video as a video message (normalized to H.264/AAC MP4).
 
-| Event | Handler behavior |
-|-------|------------------|
-| `creds.update` | `saveCreds` — persists auth files |
-| `messages.upsert` | Ignored unless `status.state === 'open'`; delegates to `handleMessage` inside try/catch |
-| `connection.update` (`qr`) | Logs pairing hint pointing at the dashboard |
-| `connection.update` (`open`) | Captures `isRegistered`, records JID, clears `lastError` |
-| `connection.update` (`close`) | Classifies error, updates status, schedules reconnect or halts |
+TikTok uses the public **tikwm** API instead of yt-dlp. MediaFire scrapes the share page,
+shows file details, then downloads the direct link as a document after you reply `1`.
 
-### Disconnect classification
+### 9. AI layer
 
-The close handler unwraps the HTTP status code from either a `Boom` instance (`error.output.statusCode`) or a plain error (`error.output?.statusCode || error?.code`):
+There is no single "AI provider" — each command talks to a different backend:
 
-| Code | Action |
-|------|--------|
-| `DisconnectReason.loggedOut` | **Terminal.** No reconnect. Session must be re-paired via dashboard. |
-| `DisconnectReason.restartRequired` | Invalidate version cache. Reconnect after **1s**. |
-| `DisconnectReason.connectionLost` | Invalidate version cache. Reconnect after **5s**. |
-| Any other code | Reconnect after **5s**. |
-| `stopping === true` | No reconnect regardless of code — set by `disconnectBot()`. |
+| Command | Provider / endpoint | Default model | Key |
+| --- | --- | --- | --- |
+| `ai` (`kariya`, `ask`) | Google GenAI | `gemini-2.0-flash` | `GEMINI_API_KEY` |
+| `kyrexi` (`kyra`, `sweetie`) | Google GenAI | `gemini-2.0-flash` | `GEMINI_API_KEY` / `KYREXI_API_KEY` |
+| `groq` (`gq`, `bro`) | `api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
+| `mistral` (`mk`) | Mistral SDK | `mistral-small-latest` | `MISTRAL_API_KEY` |
+| `cerebra` (`cere`, `sweet`) | `api.cerebras.ai/v1` | `llama3.1-70b` | `CEREBRAS_API_KEY` |
+| `openrouter` | `openrouter.ai/api/v1` | `google/gemini-2.0-flash-lite:free` | `OPENROUTER_API_KEY` |
+| `chat` (`pollinations`) | `text.pollinations.ai/openai` | `openai` | optional |
+| `chatgpt`, `chatclaude`, `chatgemini`, `chatqwen`, `chatllama` | Pollinations | per-command model | optional |
+| `meta` (`askmeta`, `metatag`) | Mentions WhatsApp's official Meta AI account | — | none |
+| `imagine`, `imaginecerebra` | `image.pollinations.ai` | 1024×1024 | optional |
 
-The reconnect timer is single-slot: every call does `clearTimeout(reconnectTimer)` before assigning, so overlapping disconnect events cannot stack reconnect loops. `startBot()` is recursive via `setTimeout`, and its rejection is caught and logged rather than crashing the process.
+Pollinations-based commands share helpers in `commands/ai/_shared.js` (prompt extraction,
+reply formatting, reactions, quoted replies). Missing API keys produce a friendly message
+instead of a crash.
 
-### `waitForConnectionOpen`
+### 10. Dashboard & REST API
 
-Pairing requires an open WebSocket, so `requestPairingCode` awaits a promise that resolves on `connection === 'open'` and rejects on `'close'`:
+`src/api/server.js` builds an Express app in this order (order matters):
 
-- Default timeout **30s**, after which it rejects with `Timed out waiting for WhatsApp to connect`.
-- If `sock?.ws?.isOpen` is already true, it resolves synchronously.
-- The handler removes itself from `sock.ev` in a `cleanup()` closure called on **both** settle paths and on timeout — no listener leak across repeated pairing attempts.
+1. `express.json()` — parse request bodies.
+2. API routes under `/api/sessions`.
+3. Static files from `src/dashboard` (`index.html`, `styles.css`, `utils/api.js`).
+4. SPA fallback `GET *` — serves `index.html` for non-API routes and JSON 404 for `/api/*`.
 
----
+The dashboard (`src/dashboard/pages/index.html`) is a single page with three views:
 
-## Session Persistence
+- **Overview** — connection status, selected session, saved-auth status, session list,
+  start / restart / stop / delete controls, uptime, memory, Node version.
+  It polls `GET /api/sessions` every 5 seconds.
+- **Link Device** — session ID + phone number form, pairing-code display with copy button and
+  an age timer, and a success banner once the session is registered and connected.
+- **Settings** — per-session preferences generated from the server-side definitions. Toggle or
+  edit fields, then press **Save changes**; the whole settings object is written and applied to
+  the live socket without a restart. The 5-second poll never overwrites an unsaved draft.
 
-Credentials use Baileys' `useMultiFileAuthState`, which writes a set of files under `AUTH_DIR` and rewrites them on every `creds.update`.
+### 11. Per-session settings
 
-Three distinct teardown semantics:
-
-| Operation | Socket | `AUTH_DIR` | Auto-reconnect |
-|-----------|--------|------------|----------------|
-| `disconnectBot()` | `sock.end(undefined)` | **preserved** | suppressed via `stopping` |
-| `logoutBot()` | closed | **`fs.rm(recursive, force)`** | suppressed |
-| `restartBot()` | closed | preserved | resumes via `startBot()` |
-
-`AUTH_DIR` is git-ignored. Anyone with read access to it holds a fully authenticated WhatsApp session — treat it as a credential, not a cache.
-
----
-
-## Control Plane API
-
-Express app assembled in `src/api/server.js`:
-
-- `express.json()` body parsing
-- `Router` mounted at `/api/bot`
-- `express.static` serving `src/dashboard`
-- Catch-all `app.get('*')`: paths under `/api` return `404 { error: 'Endpoint not found' }`; everything else serves `src/dashboard/pages/index.html` (SPA fallback)
-
-| Method | Endpoint | Body | Response |
-|--------|----------|------|----------|
-| `GET` | `/api/bot/status` | — | `getStatus()` snapshot |
-| `POST` | `/api/bot/pair` | `{ phoneNumber }` | `{ success, pairingCode }` |
-| `POST` | `/api/bot/restart` | — | `{ success, status }` |
-| `POST` | `/api/bot/disconnect` | — | `{ success, status }` |
-| `POST` | `/api/bot/logout` | — | `{ success, status }` |
-
-All mutating routes are wrapped in try/catch and return `500` with `{ error: err.message }`.
-
-`GET /api/bot/status` payload:
+Each saved session owns a JSON file at `src/database/sessions/<sessionId>/settings.json`:
 
 ```json
 {
-  "state": "open",
-  "online": true,
-  "registered": true,
-  "paired": true,
-  "jid": "94706000390@s.whatsapp.net",
-  "error": null
+  "botName": "OpenBot",
+  "dashboardName": "Main Bot",
+  "prefix": ".",
+  "private": true,
+  "autoRead": true,
+  "autoStatusSeen": true,
+  "groupMode": "all",
+  "footerText": "Powered by Sanuka",
+  "geminiApiKey": "",
+  "groqApiKey": "",
+  "mistralApiKey": "",
+  "openrouterApiKey": "",
+  "cerebrasApiKey": "",
+  "kyrexiApiKey": "",
+  "version": 1,
+  "updatedAt": "2026-12-13T15:55:19.572Z"
 }
 ```
 
-`paired` reads the live socket (`sock?.authState?.creds?.registered === true`) while `registered` reflects the last known disk-backed value — they diverge during a disconnect.
-
-### Pairing flow
-
-`POST /api/bot/pair` strips non-digits and rejects inputs shorter than 8 characters (`Enter a full phone number with country code.`). If the socket is not open it calls `startBot()` first, then `waitForConnectionOpen()` if unregistered, then `sock.requestPairingCode(phone)`.
-
-The resulting 8-digit code is entered on the phone under **Settings → Linked devices → Link a device**.
-
-> The dashboard has **no authentication**. Every route — including `/logout`, which destroys the session — is reachable by anything that can reach the port. Bind it to loopback or put it behind an authenticating reverse proxy. See [Security Notes](#security-notes).
-
----
-
-## Command System
-
-### Loading
-
-`src/events/messages.js` walks `src/commands` recursively:
-
-- Directories are traversed depth-first; only `.js` files are considered.
-- Each file is loaded with a dynamic `import()` of an absolute `file://` URL (backslashes normalized to forward slashes for Windows).
-- A file whose default export lacks `name` or `run` is skipped — this is how shared modules like `src/commands/ai/_shared.js` and the `createDownloadCommand` factory in `src/commands/downloader/_downloadCommand.js` coexist with real commands.
-- **A failed import is logged and skipped, not fatal.** One broken command file will not prevent startup.
-- Every alias is registered as an independent key pointing at the same command object, all lowercased.
-- Completion resolves `commandsReady`, which logs `Loaded N commands.`
-
-Because every `.js` file under `src/commands` is imported, a syntax error in any of them produces a load-time log line rather than a crash — but the affected command is silently absent.
-
-### Dispatch
-
-For each message in a `messages.upsert` batch:
-
-1. **Skip self-sent and empty messages.** `message.key.fromMe` and falsy `message.message` both bail.
-2. **Extract text** via `normalizeMessageContent(rawMessage)`, falling back to the raw message if normalization returns nothing. Checked in order: `conversation` → `extendedTextMessage.text` → `imageMessage.caption` → `videoMessage.caption` → `documentMessage.caption`. **Captions on media are therefore valid command input.**
-3. **Strip the prefix** if `text.startsWith(config.prefix)`; an empty remainder bails.
-4. **Split on whitespace**, discarding empties. `args` excludes the command name.
-5. **Resolve** via `resolveCommand`, which applies the numeric-reply rules below.
-6. **Check `middleware`** if present; falsy return short-circuits with `❌ Owner only command.`
-7. **Invoke `command.run(sock, sender, args, message)`** inside try/catch, replying `❌ Command failed.` on throw.
-
-`sender` is `message.key.remoteJid` (the chat), while `participant` is `message.key.participant || sender` (the individual author in groups). **Middleware receives `participant`, but `run` receives `sender`** — owner checks are per-user, responses go to the chat.
-
-### Interactive numeric replies
-
-`resolveCommand` adds prefix-free routing so users can answer prompts with a bare number:
-
-```js
-if (!command && !isCmd && /^[1-9]\d*$/.test(text) && movieEngine.hasActiveSession(participant))
-    → commands.get('movie'), args = [text, ...args]
-
-if (!command && !isCmd && /^[1-5]$/.test(text))
-    → commands.get('ytmp4') || commands.get('ytmp3') || commands.get('song')
-```
-
-Consequences worth knowing:
-
-- Movie navigation accepts **any** positive integer, gated on a live session. Downloader selection accepts only `1`–`5`, matching the five-result search cap, and requires no session — so **any bare `1`–`5` in any chat triggers a YouTube download attempt** regardless of whether a prompt preceded it.
-- Bare numerals can never reach a same-named command; the numeric branch takes precedence.
-
-### Command contract
-
-```js
-export default {
-  name: 'example',                  // required, registry key
-  aliases: ['ex', 'e'],             // optional, each becomes a key
-  desc: 'Human readable description',
-  category: 'general',              // metadata only — not enforced anywhere
-  middleware: (participant, owner) => boolean,   // optional gate
-  run: async (sock, sender, args, msg) => { ... }
-};
-```
-
-`category` is **purely descriptive**. It is never read by the dispatcher, and the bundled `menu` command renders a hardcoded string rather than introspecting the registry. There is currently no dynamic menu.
-
-The `middleware` hook is supported by the dispatcher but **no bundled command uses it** — see [Security Notes](#security-notes).
+- `settingsmanager.js` defines the schema (`SETTING_DEFINITIONS`), defaults, validation,
+  an in-memory cache, a per-session write queue and atomic `settings.json.tmp` → rename writes.
+- Files are created automatically for every registered session at startup and on first
+  dashboard visit. Corrupt JSON is renamed to `settings.corrupt-<timestamp>.json` and replaced
+  with defaults.
+- Deleting a session's auth also deletes its settings folder.
+- `botmanager` attaches the loaded settings to the live socket (`sock.settings`); saving from
+  the dashboard pushes the new values into that socket through `setActiveSessionSettings()`.
+- `private: true` (**self mode**) makes the bot ignore every chat except the linked account's
+  own "Message yourself" chat. Comparison handles device suffixes (`:12`) and `@lid` IDs.
+- `prefix` changes the command trigger per session (1–3 characters, no spaces). `.menu`,
+  replies, and cooldown notices all use it.
+- `autoRead` sends read receipts for normal incoming messages. `autoStatusSeen` marks
+  `status@broadcast` updates as viewed. Both are best-effort and never block message handling.
+- `groupMode` controls group chats: `all`, `mention` (only when the bot is mentioned), or `off`.
+- `botName` and `footerText` are used in the menu, AI reply headers/footers, and dashboard
+  labels. `dashboardName` renames the session in the dashboard list, chips, and footer.
+- **API keys** are per-session overrides. When set, they take priority over the matching `.env`
+  value; empty fields fall back to `.env`. Wired keys: Gemini/Google, Groq, Mistral,
+  OpenRouter, Cerebras, and Kyrexi (which can also fall back to the Gemini key).
+  Values are stored in the JSON file in plain text — protect the dashboard and the file.
+- To add a setting: append a definition to `SETTING_DEFINITIONS`, then wire its behaviour where
+  it is consumed. Supported form types are `text`, `secret`, `boolean`, and `select`;
+  `category` groups fields in the dashboard. The form is generated automatically.
 
 ---
 
-## Command Reference
+## REST API reference
+
+Base URL: `http://localhost:<PORT>/api/sessions`
+
+### `GET /`
+
+List all sessions (saved on disk and/or active) plus system telemetry.
+
+```json
+{
+  "sessions": [
+    {
+      "sessionId": "user_947",
+      "exists": true,
+      "registered": true,
+      "active": true,
+      "connected": true,
+      "user": { "id": "947...:12@s.whatsapp.net", "name": "Sanuka" }
+    }
+  ],
+  "system": { "uptimeSec": 123, "memoryMb": 42, "nodeVersion": "v24.14.1" }
+}
+```
+
+`connected` requires both a live socket **and** `registered: true`, so it does not turn green
+just because a pairing code was requested.
+
+### `POST /pair`
+
+Request a pairing code.
+
+```json
+{ "sessionId": "user_947", "phoneNumber": "94701373894" }
+```
+
+Success:
+
+```json
+{
+  "success": true,
+  "sessionId": "user_947",
+  "pairingCode": "ABCD1234",
+  "message": "Enter this code in WhatsApp → Linked Devices"
+}
+```
+
+Errors: `400` (invalid phone), `409` (already linked), `504` (timeout), `500` (other).
+
+### `GET /:sessionId`
+
+Status for one session.
+
+```json
+{
+  "sessionId": "user_947",
+  "exists": true,
+  "registered": true,
+  "active": true,
+  "connected": true,
+  "user": { "id": "...", "name": "..." }
+}
+```
+
+### `POST /:sessionId/start`
+
+Create/connect a socket using the saved auth state (no re-pairing).
+
+### `POST /:sessionId/restart`
+
+Stop the socket, then start it again from the saved auth state.
+
+### `POST /:sessionId/stop`
+
+Close the socket but keep the saved auth on disk.
+
+### `DELETE /:sessionId`
+
+Stop the session and delete its auth folder **and** its settings folder. The device is unlinked
+and must be paired again.
+
+### `GET /:sessionId/settings`
+
+Return the session's settings plus the field definitions used to render the dashboard form.
+Creates `settings.json` with defaults if it does not exist. `404` if the session folder is missing.
+
+```json
+{
+  "sessionId": "user_948",
+  "settings": { "botName": "OpenBot", "private": true, "autoStatusSeen": true },
+  "definitions": [
+    { "key": "botName", "label": "Bot name", "type": "text", "default": "OpenBot", "implemented": true }
+  ]
+}
+```
+
+### `PUT /:sessionId/settings`
+
+Save the whole settings object. Unknown keys and wrong types return `400`.
+
+```json
+{
+  "settings": {
+    "botName": "Sanuka Bot",
+    "dashboardName": "Main Bot",
+    "prefix": "!",
+    "private": false,
+    "autoRead": true,
+    "autoStatusSeen": true,
+    "groupMode": "mention",
+    "footerText": "Powered by Sanuka",
+    "geminiApiKey": "",
+    "groqApiKey": ""
+  }
+}
+```
+
+Returns `{ "success": true, "sessionId": "...", "settings": { ... } }` and updates the live
+socket immediately when the session is running.
+
+---
+
+## Command reference
+
+Default prefix: `.` (configurable with `BOT_PREFIX`). Commands are case-insensitive.
+
+### General / utility
+
+| Command | Aliases | What it does |
+| --- | --- | --- |
+| `.menu` | `help`, `m` | Interactive menu. Reply `1-4` for categories, `0` for main. |
+| `.aimenu` | — | Opens the AI command menu directly. |
+| `.alive` | — | Bot status: uptime, memory, platform. |
+| `.ping` | — | Measures round-trip latency. |
+| `.jid` | — | Shows the current chat/group JID. |
+| `.getdp` | `profilepic`, `pp`, `getpic` | High-resolution profile picture of a mentioned/replied user or group. |
+| `.vo` | `viewonce`, `vv` | Re-sends a replied view-once image/video/audio to your DM. |
+| `.compress` | — | Reply to a video/audio with the command to compress it with ffmpeg. |
+| `.document` | — | Reply to media with the command to send it back as a document. |
+| `.movie` | `mv`, `downloadmovie` | Search movies/TV; select results/seasons/episodes/quality by number. |
+| `.moviebox` | `movieboxdl` | Same as `.movie`. |
+| `.cinesubz` | `cinetv` | Cinesubz movie search and download flow. |
+
+### Downloaders
+
+| Command | Usage | Notes |
+| --- | --- | --- |
+| `.song` | `.song <name or URL>` | YouTube audio (≤ 25 MB) via yt-dlp; reply `1-5` when given a search query. |
+| `.ytmp4` | `.ytmp4 <query or URL>` | YouTube video (≤ 64 MB); reply `1-5` to pick a result, or paste a link to download immediately. |
+| `.tiktok` | `.tiktok <url or query>` | TikTok HD, no watermark (tikwm API). |
+| `.fb` | `.fb <facebook URL>` | Facebook video via yt-dlp (link required). |
+| `.mediafire` | `.mediafire <url>` | Shows file details, downloads as a document after you reply `1`. |
 
 ### AI
 
-| Command | Aliases | Model / route |
-|---------|---------|---------------|
-| `.chat` | `pollinations` | `openai` via Pollinations |
-| `.chatgpt` | `gpt`, `openai` | `openai` via Pollinations |
-| `.chatgemini` | `gemini`, `googleai` | `gemini-3-flash` via Pollinations |
-| `.chatclaude` | `claude`, `anthropic` | `claude-large` via Pollinations |
-| `.chatllama` | `llama`, `metaai` | `llama` via Pollinations |
-| `.chatqwen` | `qwen`, `qwenai` | `qwen-coder` via Pollinations |
-| `.groq` | `gq`, `bro` | `llama-3.3-70b-versatile` (Groq API) |
-| `.mistral` | `mKariya`, `mk` | `mistral-small-latest` (`@mistralai/mistralai`) |
-| `.openrouter` | — | `openrouter/free` |
-| `.cerebra` | `cere`, `sweet` | `llama3.1-70b` |
-| `.kyrexi` | `kyra`, `sweetie` | `gemini-2.5-flash` (`@google/genai`) |
-| `.ai` | `kariya`, `ask` | `gemini-2.5-flash` (`@google/genai`) |
-| `.meta` | `askmeta`, `metatag` | utility |
-| `.imagine` | `draw`, `paint`, `img` | Pollinations image endpoint |
-| `.imaginecerebra` | `icere`, `cdraw`, `cai` | Cerebras image |
-
-### Downloader
-
-| Command | Type | Notes |
-|---------|------|-------|
-| `.ytmp4` | video | Search or direct link |
-| `.ytmp3` | audio | MP3 when ffmpeg present |
-| `.ytm3` | audio | Variant |
-| `.song` | audio | Variant |
-| `.tiktok` | video | Link required |
-| `.fb` | video | Link required (facebook / fb.watch) |
-| `.mediafire` | file | Direct link scrape, no yt-dlp |
-
-### General & Utility
-
-`menu` · `ping` · `alive` · `jid` · `getdp` (`profilepic`, `pp`, `getpic`) · `vo` (`viewonce`, `retrieve`) · `upload` (`url`, `tourl`) · `compress` · `document` · `imagehost` (`hostimage`) · `longlink` (`makelong`, `obscureurl`, `biglink`) · `reveal` · `movie` (`mv`, `downloadmovie`, `moviebox`, `movieboxdl`) · `cinesubz` (`cinetv`) · `send` (`sendtext`) · `send_payload` (`payload_cinefy`, `payload_send`)
-
-### Group
-
-| Command | File | Notes |
-|---------|------|-------|
-| `.kick` | `groups/kick.js` | Resolves target from reply `contextInfo.participant`, else first `mentionedJid` |
-| `.hidetag` | `groups/hidetag.js` | Mentions all participants |
-| `.tagall` | `groups/welcome.js` | Note: the command name is `tagall`, not `welcome` |
-
-`.kick` calls `sock.groupParticipantsUpdate(sender, [target], 'remove')` and therefore only works when invoked in a group, with the bot as admin.
+| Command | Aliases | Notes |
+| --- | --- | --- |
+| `.ai` | `kariya`, `ask` | Gemini 2.0 Flash. |
+| `.kyrexi` | `kyra`, `sweetie` | Gemini persona. |
+| `.groq` | `gq`, `bro` | Groq Llama 3.3 70B. |
+| `.mistral` | `mk` | Mistral Small. |
+| `.cerebra` | `cere`, `sweet` | Cerebras Llama 3.1 70B. |
+| `.openrouter` | — | OpenRouter. |
+| `.meta` | `askmeta`, `metatag` | Mentions the official Meta AI account with your prompt. |
+| `.chat` | `pollinations` | Pollinations chat. |
+| `.chatgpt` | `gpt`, `openai` | Pollinations `openai`. |
+| `.chatclaude` | `claude`, `anthropic` | Pollinations `claude-large`. |
+| `.chatgemini` | `gemini`, `googleai` | Pollinations `gemini-3-flash`. |
+| `.chatqwen` | `qwen`, `qwenai` | Pollinations `qwen-coder`. |
+| `.chatllama` | `llama`, `metaai` | Pollinations `llama`. |
+| `.imagine` | `draw`, `paint`, `img` | AI image generation. |
+| `.imaginecerebra` | `icere`, `cdraw`, `cai` | AI image generation (persona). |
 
 ---
 
-## Downloader Engine
+## Writing a new command
 
-`src/engines/downloader/downloader.engine.js` shells out to `yt-dlp` via `child_process.spawn`.
+1. Create a file anywhere under `src/commands/` (subfolders become categories by convention):
 
-### Binary resolution
+   ```js
+   // src/commands/general/hello.js
+   import { sendText } from '../../wrappers/sendtext.js';
 
-Three candidates are tried in order:
+   export default {
+     name: 'hello',
+     aliases: ['hi'],
+     desc: 'Say hello',
+     category: 'general',
+     run: async (sock, sender, args, msg) => {
+       const name = args.join(' ') || 'there';
+       await sendText(sock, sender, `Hello ${name}!`);
+       // Optional: react to the command message
+       if (msg?.key) {
+         await sock.sendMessage(sender, { react: { text: '👋', key: msg.key } });
+       }
+     }
+   };
+   ```
 
-```js
-[ { command: 'py',       args: ['-m', 'yt_dlp'] },
-  { command: 'python',   args: ['-m', 'yt_dlp'] },
-  { command: 'yt-dlp',   args: [] } ]
-```
+2. Restart the bot. It is auto-loaded (`📡 Loaded command: hello`), no registry edits needed.
 
-The loop advances to the next candidate **only** when the error message matches `/not recognized|ENOENT|No module named yt_dlp/i` — i.e. the binary is absent, not when it ran and failed. A genuine download error propagates immediately. If all three are exhausted, the thrown message names the last error, and the command layer surfaces an install hint.
+3. If it should be owner-only, add an inline middleware:
 
-### Platform detection
+   ```js
+   export default {
+     name: 'admin',
+     middleware: (jid, owner) => jid === `${owner}@s.whatsapp.net`,
+     run: async () => {}
+   };
+   ```
 
-```js
-/tiktok\.com|vm\.tiktok\.com/i                  → 'tiktok'
-/facebook\.com|fb\.watch|fb\.com/i              → 'facebook'
-/youtu\.be|youtube\.com|music\.youtube\.com/i    → 'youtube'
-otherwise                                       → 'youtube'
-```
+4. If it should be rate-limited, add its name to `HEAVY_COMMAND_NAMES` in
+   `src/events/messages.js` or give it `category: 'ai'`.
 
-Non-URL input on the YouTube platform is rewritten to a yt-dlp search prefix — `ytsearch5:` for `searchMedia`, `ytsearch1:` for `downloadMedia`.
+Useful helpers:
 
-### Metadata probe
+- `sendText(sock, jid, text)` — plain text reply.
+- `sock.sendMessage(jid, payload, { quoted: msg })` — full Baileys message API.
+- `downloadMediaMessage(...)` — download quoted media.
+- `movieEngine` / `downloadMedia` / `searchMedia` — reuse existing engines.
+
+---
+
+## Runtime data & storage
+
+| Path | Contents | Safe to delete? |
+| --- | --- | --- |
+| `src/sessions/<sessionId>/` | Baileys auth state (creds, pre-keys, sessions). | Yes, but the device unlinks and must be re-paired. |
+| `src/database/sessions/<sessionId>/settings.json` | Per-session settings (bot name, private mode, …). | Created at runtime; deleted with the session although it holds no auth. |
+| `.cache/downloader/<uuid>/` | Temporary yt-dlp downloads. | Yes (auto-cleaned; stale dirs after a crash are safe to remove). |
+| `logs/error.log` | Errors and fatal messages. | Yes. |
+| `.env` | Secrets. | Never commit, back it up. |
+
+There is **no external database server**. Per-session settings are plain JSON files (see the
+table above); conversational state (menus, search results, movie selections) is in memory and is
+lost on restart.
+
+---
+
+## NPM scripts & utilities
 
 ```bash
-yt-dlp --no-check-certificates --dump-single-json --no-playlist --no-warnings <target>
-```
-
-`normalizeInfo` unwraps a playlist by taking the first truthy entry when `entries` is an array. `bestThumbnail` sorts `info.thumbnails` by `width * height` descending and falls back to `info.thumbnail`.
-
-> `--no-check-certificates` disables TLS validation on every outbound fetch. It is present because some hosts present broken chains, but it removes the guarantee that the download came from the host you asked for.
-
-### Format selection and size caps
-
-| Mode | Caps | Selector |
-|------|------|----------|
-| Audio (ffmpeg) | 25 MB | `bestaudio/best` + `-x --audio-format mp3 --audio-quality 0` |
-| Audio (fallback) | 25 MB | `bestaudio[ext=m4a]/bestaudio/best` (no transcode) |
-| Video | 64 MB | `b[ext=mp4][height<=480]/bv*[ext=mp4][height<=480]+ba[ext=m4a]/b[ext=mp4]/best` + `--merge-output-format mp4` |
-
-`MAX_AUDIO_SIZE = 25 * 1024 * 1024` and `MAX_VIDEO_SIZE = 64 * 1024 * 1024` are enforced twice: as `--max-filesize`, and again with an explicit `fs.stat` check that reports the real size in MB.
-
-The ffmpeg probe (`ffmpeg -version`) is memoized in `ffmpegAvailable`. If the MP3 transcode path throws, the job directory is wiped and recreated before falling back to the container-native download — so a partial transcode cannot be picked up by `findDownloadedFile`.
-
-### Job lifecycle
-
-1. `jobsDir = .cache/downloader/<crypto.randomUUID()>` — one directory per download, git-ignored.
-2. yt-dlp writes to `media.%(ext)s` inside it.
-3. `findDownloadedFile` skips `.part` and `.ytdl` artifacts, tries preferred extensions in order, then falls back to a media-extension regex.
-4. The file is read fully into a `Buffer` and returned with `fileName`, `mimetype` (from `mimeFor`), and `extension`.
-5. `finally` removes the job directory with `rm(recursive, force)`.
-
-Filenames are sanitized by `cleanFileName`: reserved characters and control codes stripped, whitespace collapsed, truncated to 80 chars. Spawned processes use `windowsHide: true` to avoid console flashes on Windows.
-
-> The whole file is buffered in memory before sending, so the 64 MB cap is also a per-message heap cost. Under concurrent downloads this is the main memory pressure point.
-
-### Interactive search flow
-
-`createDownloadCommand({ name, desc, type, platform, usage, detailCard })` builds the shared downloader commands:
-
-- **Direct link** → immediate download and send.
-- **Search query** → `searchMedia` returns up to 5 results; the top result is posted as a thumbnail card captioned `Reply with 1 to download this video`, and state is stashed in a module-level `searchState` Map keyed by sender.
-- A reply of `1`–`5` while state exists downloads that entry and **deletes the state immediately**, before any network work.
-- State self-expires via `setTimeout(..., 2 * 60 * 1000)`.
-
-Note the command-level `searchState` (2 min, no size cap) is separate from the dispatcher-level numeric routing in `messages.js`.
-
----
-
-## Movie Engine
-
-`src/engines/downloader/movie.engine.js` drives a multi-step conversational flow against a third-party HTTP API.
-
-### State machine
-
-Sessions are held in a module-level `Map` keyed by sender JID:
-
-```
-.search <query>
-      │
-      ▼
- SEARCH_SELECT ──.fetchMediaDetails(i)──┬─(downloads)──► QUALITY_SELECT
-                                          │                  │
-                                          └─(seasons)──► TV_SEASON_SELECT
-                                                                │
-                                              .fetchSeasonEpisodes(i)
-                                                                ▼
-                                                        TV_EPISODE_SELECT
-                                                                │
-                                              .fetchEpisodeDetails(i)
-                                                                ▼
-                                                        QUALITY_SELECT
-                                                                │
-                                                 .getFinalStream(i)
-                                                                ▼
-                                                          (deleted)
-```
-
-- `SESSION_TTL_MS = 300000` (5 minutes). Expiry is enforced lazily inside `hasActiveSession`, which sweeps stale entries on every call — there is no background timer.
-- `searchTitle` deletes any prior session before starting, so a new search always resets cleanly.
-- `getFinalStream` deletes the session **synchronously before returning**, preventing a completed session from being replayed.
-- Entries with quality `SUB` (subtitle-only) are filtered out of every download list.
-- `normalizeMediaType` classifies a hit as TV when its type string contains `tv`, `series`, or `show`, selecting `/tv/info` over `/info`.
-
-The dispatcher consults `movieEngine.hasActiveSession(participant)` on every prefix-free numeric message, which is what allows bare-number navigation.
-
-> This engine's API key and base URL are **hardcoded in source** at the top of the file. See [Security Notes](#security-notes).
-
----
-
-## AI Layer
-
-`src/commands/ai/_shared.js` centralizes the Pollinations transport.
-
-### Chat transport
-
-```
-POST https://gen.pollinations.ai/v1/chat/completions
-Headers: Content-Type: application/json
-         Authorization: Bearer <POLLINATIONS_API_KEY | POLLINATIONS_KEY>   // only if present
-Body:    { model, messages: [{role:'system',...}?, {role:'user',...}], temperature }
-```
-
-- The endpoint is OpenAI Chat Completions compatible, so any provider-specific command is a matter of swapping `model`.
-- `temperature` defaults to `0.8` and is only included when `typeof temperature === 'number'`.
-- The `Authorization` header is **omitted entirely** when no key is set, which is what allows keyless anonymous access to the free tier.
-- `getReplyText` reads `data.choices[0].message.content.trim()`, falling back to `No response received.`
-
-### Helpers
-
-| Helper | Purpose |
-|--------|---------|
-| `getChatJid(sender, msg)` | `msg.key.remoteJid \|\| sender` — reply into the originating chat |
-| `getPrompt(args)` | `args.join(' ').trim()` |
-| `getPollinationsApiKey()` | First non-empty of `POLLINATIONS_API_KEY`, `POLLINATIONS_KEY` |
-| `sendReaction(sock, sender, msg, text)` | Reaction, no-op without `msg.key` |
-| `sendQuotedText(sock, sender, msg, text)` | Quoted reply |
-
-### Image generation
-
-`.imagine` bypasses the JSON transport entirely and builds a Pollinations image URL:
-
-```
-https://image.pollinations.ai/p/<encodeURIComponent(prompt)>?width=1024&height=1024&nologo=true
-```
-
-The resulting URL is sent as `{ image: { url } }`, so **generation happens on WhatsApp's servers fetching the URL**, not on the bot host — the bot never downloads or stores the image. Failures are caught locally and surfaced as `❌ CINEFy: Failed to generate image.`
-
----
-
-## Logging
-
-`src/lib/logger.js` implements the interface Baileys expects (the `logger` option) **without** a logging dependency:
-
-| Method | Behavior |
-|--------|----------|
-| `info` | `console.log` with ISO timestamp — not persisted |
-| `warn` | `console.warn` with ISO timestamp — not persisted |
-| `error` | `console.error` **and** `fs.appendFileSync` to `logs/error.log` |
-| `fatal` | `console.error` — not persisted |
-| `debug` | **No-op** |
-| `trace` | **No-op** |
-| `child` | Returns the same logger (scoped children ignored) |
-
-`formatLogArg` normalizes arguments: `Error` → `arg.stack || arg.message`, plain object → `JSON.stringify` inside a try/catch (circular structures degrade to `String(arg)`), everything else → `String(arg)`.
-
-Consequences:
-
-- **Only errors are durable.** `info`/`warn` exist solely in the console. There is no log rotation and no size cap — `logs/error.log` grows without bound.
-- `debug` and `trace` are stubbed out. Baileys' verbose diagnostics are unavailable; enable them by adding `console.debug` to those two methods.
-- `appendFileSync` is **synchronous**. Every error blocks the event loop on disk I/O. Fine for a low-rate bot, pathological under an error storm.
-- The same `logger` object is injected into `makeWASocket`, so Baileys' internal errors land in `logs/error.log` alongside your own.
-- The logger is passed to Baileys *instead of* configuring a real winston/pino instance — a genuine winston logger would give you levels, transports, and rotation for free.
-
----
-
-## Project Layout
-
-```
-.
-├── index.js                       # Entry: server → isPaired() → startBot()
-├── config.js                      # Env parsing, path resolution
-├── package.json
-├── .env                           # Secrets (git-ignored)
-├── logs/
-│   └── error.log                  # Auto-created, errors only
-├── auth/                          # Multi-file creds (git-ignored, session credential)
-├── .cache/
-│   └── downloader/<uuid>/         # Per-download job dirs (git-ignored)
-└── src/
-    ├── bot.js                     # Socket lifecycle, reconnect, pairing, status
-    ├── api/
-    │   ├── server.js              # Express app assembly
-    │   └── routes.js              # /api/bot/* handlers
-    ├── dashboard/
-    │   ├── pages/index.html
-    │   ├── styles.css
-    │   └── utils/api.js           # Thin fetch wrapper over /api/bot
-    ├── events/
-    │   └── messages.js            # Command loader + dispatcher
-    ├── commands/
-    │   ├── general/               # menu, ping, alive, jid, getdp, vo, upload,
-    │   │                          # compress, document, imagehost, longlink,
-    │   │                          # reveal, movie, cinesubz, send, send_payload
-    │   ├── downloader/            # ytmp4, ytmp3, ytm3, song, tiktok, fb, mediafire
-    │   │                          # _downloadCommand.js (factory, not a command)
-    │   ├── ai/                    # chat*, groq, mistral, openrouter, cerebra,
-    │   │                          # kyrexi, meta, ai, imagine*
-    │   │                          # _shared.js (transport, not a command)
-    │   └── groups/                # kick, hidetag, welcome (exports `tagall`)
-    ├── engines/downloader/
-    │   ├── downloader.engine.js   # yt-dlp + ffmpeg orchestration
-    │   └── movie.engine.js        # Conversational movie/TV session state machine
-    ├── lib/
-    │   ├── send.js                # sendText helper
-    │   ├── logger.js              # Baileys-compatible logger
-    │   └── fetch.js
-    └── middleware/
-        └── owneronly.js           # ownerOnly(sender, ownerNumber)
+npm start        # node index.js
+npm test         # placeholder (prints "Error: no test specified")
+node flow.js     # prints an annotated directory tree with file count/size/depth
 ```
 
 ---
 
-## Extending
+## Troubleshooting
 
-### Add a command
+### `getaddrinfo ENOTFOUND web.whatsapp.com`
 
-Create `src/commands/<category>/<name>.js` — any depth works, the loader recurses.
+The machine could not resolve WhatsApp's server (DNS/network/VPN/proxy issue). It is **not** a
+code bug.
 
-```js
-// src/commands/general/hello.js
-export default {
-  name: 'hello',
-  aliases: ['hi'],
-  desc: 'Greet the sender',
-  category: 'general',
-  run: async (sock, sender, args, msg) => {
-    await sock.sendMessage(sender, { text: `Hello ${sender.split('@')[0]}` });
-  }
-};
-```
+- The bot now keeps retrying and keeps the pairing request alive for
+  `PAIRING_TIMEOUT_MS` (default 2 minutes).
+- If it persists, try another DNS (`1.1.1.1`, `8.8.8.8`), disable VPN/proxy, or check your
+  firewall. Verify with:
+  ```bash
+  nslookup web.whatsapp.com
+  ```
 
-No registration step. Restart the process (or `POST /api/bot/restart`).
+### Pairing times out
 
-### Gate a command by owner
+- Confirm the phone number is **full international format** without `+` or a leading `0`
+  (`94701373894`, not `0701373894`).
+- Wait for the previous connection to settle, then click Generate again (a new code is
+  created; the old one becomes invalid).
+- Increase `PAIRING_TIMEOUT_MS` if your network is slow.
+- Check the terminal for `Network/DNS problem` warnings.
 
-The dispatcher supports this, but you must wire it yourself — nothing does today:
+### "This session is already linked"
 
-```js
-import { ownerOnly } from '../../middleware/owneronly.js';
+`creds.json` has `registered: true`. Use **Delete Auth** in the dashboard (or
+`DELETE /api/sessions/:id`) before pairing again.
 
-export default {
-  name: 'danger',
-  middleware: ownerOnly,        // called as middleware(participant, config.owner)
-  run: async (sock, sender) => { /* ... */ }
-};
-```
+### Session shows **Unpaired** but a code was generated
 
-`ownerOnly` strips non-digits from both sides before comparing.
+Expected. Requesting a code writes `creds.me` but does **not** register the device. The status
+becomes **Registered / Connected** only after the code is entered on the phone and the socket
+restarts. Do not request codes repeatedly while entering one.
 
-> **`ownerOnly` fails open:** `if (!ownerNumber) return true`. If `OWNER_NUMBER` is unset or empty, *every* command guarded by this middleware is open to all users. It also compares only the number portion, so it does not distinguish a JID's device or LID suffix.
+### `yt-dlp is not installed`
 
-### Add an AI provider
+Install it (`py -m pip install -U yt-dlp`) or put the `yt-dlp` binary on `PATH`. The engine
+tries `py -m yt_dlp`, `python -m yt_dlp`, then `yt-dlp`.
 
-Add a command that reuses the shared transport:
+### `FFmpeg is not installed`
 
-```js
-// src/commands/ai/myprovider.js
-import { callPollinationsChat, getPrompt, getReplyText, sendQuotedText } from './_shared.js';
+Install ffmpeg and make sure `ffmpeg -version` works in the same terminal.
 
-export default {
-  name: 'myprovider',
-  aliases: ['mp'],
-  desc: 'Query some model',
-  category: 'ai',
-  run: async (sock, sender, args, msg) => {
-    const data = await callPollinationsChat({
-      model: 'some-model-id',
-      prompt: getPrompt(args),
-      systemPrompt: 'You are a helpful assistant.'
-    });
-    await sendQuotedText(sock, sender, msg, getReplyText(data));
-  }
-};
-```
+### Downloads fail or are too large
 
-### Add a downloader command
+WhatsApp limits are enforced in the engine: **25 MB audio**, **64 MB video**. Lower-quality
+formats are preferred to stay under the limit.
 
-```js
-// src/commands/downloader/ytwebm.js
-import { createDownloadCommand } from './_downloadCommand.js';
+### Bot doesn't reply to commands
 
-export default createDownloadCommand({
-  name: 'ytwebm',
-  desc: 'Download a YouTube video as MP4',
-  type: 'video',
-  platform: 'youtube',
-  usage: '.ytwebm <link | search query>'
-});
-```
+- The prefix must match `BOT_PREFIX` (default `.`).
+- Make sure the sending account is not the bot itself (`fromMe` messages are ignored).
+- Check the terminal for `❓ Command not found` and `❌ Command failed` logs.
+- AI commands need the matching API key in `.env`.
+
+### Port already in use
+
+Set a different `PORT` in `.env`, or stop the process using 3000.
 
 ---
 
-## Deployment
+## Operational notes & limitations
 
-### PM2
-
-```bash
-npm install -g pm2
-pm2 start index.js --name "cinefy-bot"
-pm2 save
-pm2 startup
-pm2 logs cinefy-bot
-```
-
-Use `--max-restart 10 --restart-delay 5000` if you want PM2 to supervise the process as well. Note the bot already self-reconnects internally, so PM2 restarts should be reserved for genuine crashes.
-
-### systemd
-
-```ini
-[Unit]
-Description=CINEFy MD WhatsApp Bot
-After=network.target
-
-[Service]
-Type=simple
-User=whatsapp
-WorkingDirectory=/opt/cinefy-bot
-ExecStart=/usr/bin/node index.js
-Restart=always
-RestartSec=10
-Environment=NODE_ENV=production
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### Docker
-
-```dockerfile
-FROM node:20-slim
-
-# yt-dlp + ffmpeg are hard requirements for the downloader commands
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 python3-pip ffmpeg ca-certificates \
-    && pip3 install --break-system-packages -U yt-dlp \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci --omit=dev
-COPY . .
-
-ENV NODE_ENV=production
-EXPOSE 3000
-VOLUME ["/app/auth"]
-
-CMD ["node", "index.js"]
-```
-
-```bash
-docker build -t cinefy-bot .
-docker run -d \
-  --name cinefy-bot \
-  --restart unless-stopped \
-  -p 127.0.0.1:3000:3000 \
-  --env-file .env \
-  -v "$(pwd)/auth:/app/auth" \
-  cinefy-bot
-```
-
-Bind to `127.0.0.1` and reverse-proxy if you need external access — see the security notes.
-
-### Keeping the session across deploys
-
-`AUTH_DIR` must survive container replacement. Without a mounted volume, every deploy forces a re-pair. Back it up with the same care as any other credential.
+- **Single process.** Session state lives in memory; do not run multiple instances against
+  the same `src/sessions` folder.
+- **No horizontal scaling.** No Redis/DB/queue. Menus, searches and movie flows are per-process.
+- **Not a webhook bot.** Everything is driven by the Baileys WebSocket; there is no public
+  inbound endpoint besides the dashboard.
+- **Pairing codes are single-use and short-lived.** Generate a fresh one if it expires.
+- **Session media is temporary.** Downloads are deleted after sending; only auth state is
+  persisted.
+- **Dashboard has no authentication.** Anyone who can reach the port can control sessions.
+  Bind it to localhost or put it behind a reverse proxy with auth before exposing it.
+- **Owner check is opt-in per command**, and an empty `OWNER_NUMBER` makes everyone an owner.
 
 ---
 
-## Security Notes
+## Safety, security & legal
 
-Review these before exposing the bot.
-
-### 1. The dashboard is unauthenticated
-
-Every `/api/bot/*` route is open, including `POST /logout`, which irreversibly destroys the paired session. There is no auth, no CSRF protection, and no rate limiting. Anyone who can reach the port can unpair the bot, force restarts into a reconnect loop, or read the connected JID.
-
-**Mitigate:** bind to loopback (`127.0.0.1`) or front with an authenticating reverse proxy. Add middleware-level auth if the port must be exposed.
-
-### 2. A credential is hardcoded in source
-
-`src/engines/downloader/movie.engine.js` contains a live API key and base URL as module-level constants:
-
-```js
-const API_KEY = 'chama_api_...';
-```
-
-Unlike `.env` — which is git-ignored — **this file is tracked and will be committed**. Move it to an env var immediately:
-
-```js
-const API_KEY = process.env.CHAMA_API_KEY;
-const BASE_URL = process.env.CHAMA_BASE_URL || 'https://chama-movie-api.koyeb.app/api/v1/movie/moviebox';
-```
-
-If this key has already been pushed, treat it as compromised and rotate it at the provider.
-
-### 3. Live secrets are present in the working tree
-
-The local `.env` contains populated values for Gemini, Mistral, Groq, OpenRouter, Cerebras, Kyrexi, and Pollinations. `.gitignore` correctly excludes `.env`, so verify with `git status` before your first commit that nothing sensitive is staged.
-
-### 4. Owner-only commands are not actually gated
-
-`src/middleware/owneronly.js` exists and the dispatcher honors `command.middleware`, but **no command uses it** — including `.send` and `.send_payload`, which are merely labelled `category: 'owner'`. `category` is never read by the dispatcher.
-
-This means anyone in any chat where the bot is present can invoke `.send`, which repeatedly messages an arbitrary phone number, and `.send_payload`. Attach `middleware: ownerOnly` to both before deploying.
-
-### 5. `ownerOnly` fails open
-
-```js
-if (!ownerNumber) return true;
-```
-
-An unset or empty `OWNER_NUMBER` disables every guard it is attached to. There is no warning at boot. Set the variable explicitly, and consider changing this to fail closed.
-
-### 6. Bulk-messaging commands
-
-`.send` loops `times` sends with `delay` ms between them to any number you supply, with no rate limit beyond your own delay argument and no allowlist. This is a spam primitive and a fast route to a WhatsApp ban. `.send_payload` is similar.
-
-### 7. TLS verification is disabled for downloads
-
-`--no-check-certificates` is passed to every yt-dlp invocation, removing protection against interception or a substituted source file.
-
-### 8. `antiban` is off
-
-`antiban: false` in the socket options disables Baileys' evasion heuristics. Combined with the bulk senders above, expect `401`/`403` disconnects and possible account restriction.
-
-### 9. Unbounded log growth
-
-`logs/error.log` is appended synchronously with no rotation or size cap. An error loop will fill the disk. Use a real logger with a rotating file transport.
-
-### 10. Remote code loading scope
-
-Every `.js` file under `src/commands` is imported at startup. That directory must be treated as trusted code — anything that can write there achieves code execution on the next restart.
+- `.env` contains API keys and phone numbers. Keep it out of version control. If you publish
+  this repo, rotate any keys that were committed.
+- `src/sessions/` contains credentials that fully control the linked WhatsApp account. Treat
+  those folders like passwords.
+- Automating WhatsApp is against WhatsApp's Terms of Service and can lead to account
+  restrictions or bans. Use a number you can afford to lose, avoid spammy behavior, and respect
+  rate limits.
+- The dashboard and API are unauthenticated by design. Do not expose the port to the internet
+  without protection.
 
 ---
 
 ## Credits
 
-- [`amiudmodz`](https://www.npmjs.com/package/amiudmodz) — actively maintained Baileys fork used as the socket library
-- [Baileys](https://github.com/WhiskeySockets/Baileys) — upstream WhatsApp Web library
-- [UDMODZ](https://udmodz.site) — for baileys and kyrexi intergritation
-- [AI Providers]
-
-
-## License
-
-ISC/MIT — see `package.json`.
+- **OpenBot** by **Sanuka**.
+- WhatsApp engine: [Baileys](https://github.com/WhiskeySockets/Baileys) by WhiskeySockets.
+- Media: `yt-dlp`, `ffmpeg`, `aria2c`, tikwm, MediaFire, Chama movie API, Cinesubz.
+- AI: Google Gemini, Groq, Mistral, Cerebras, OpenRouter, Pollinations, Meta AI.
